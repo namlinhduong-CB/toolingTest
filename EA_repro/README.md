@@ -20,6 +20,8 @@ You can drive it from the command line or from the local web UI.
 ./ea_repro.py status
 ./ea_repro.py query 'SELECT VALUE COUNT(*) FROM ext_data;'
 ./ea_repro.py load --documents 250000             # reshape the dataset in place
+./ea_repro.py down                                # stop, but keep the data
+./ea_repro.py start                               # bring it back
 ./ea_repro.py down --purge                         # delete everything
 ```
 
@@ -38,8 +40,8 @@ control panel opens in your browser with the following:
   already run Couchbase or MinIO on 8091/8095/9000.
 - The Dataset tab, which resizes the S3 dataset (`load`) without rebuilding the
   cluster.
-- Lifecycle buttons for *Status* and *Tear down*, with an optional purge
-  checkbox.
+- Lifecycle buttons for *Status*, *Start* and *Tear down*, with an optional
+  purge checkbox. *Create* asks first if it is about to replace an environment.
 - An Endpoints panel, once an environment is up. It has *Open MinIO Console*
   and *Open EA Console* buttons, plus links and credentials.
 - A Run SQL++ box with a *Run query* button.
@@ -144,20 +146,27 @@ runs.
   points EA's blob storage at MinIO. It then initialises the cluster (and for
   `--nodes > 1`, joins the nodes and rebalances), generates and uploads the
   dataset, creates the link and external collection, and finally verifies the
-  count.
+  count. Note however, `up` always builds a new cluster, so it deletes any
+  existing environment with the same `--project`, along with its data. It asks
+  first in a terminal, unless you pass `--force`.
+- `start` brings an environment back with its data, after a `down`, a reboot or
+  a Docker Desktop restart.
 - `status` shows the containers, the cluster nodes and quotas, and the live
   `ext_data` document count.
 - `query` runs any SQL++ statement against the analytics service, taken as an
   argument or from stdin. It prints the raw JSON response.
 - `load` regenerates or resizes the S3 dataset (`--documents`,
   `--docs-per-file`, `--payload-bytes`) without rebuilding the cluster.
-  `--append` adds to the dataset instead of wiping it.
+  `--append` adds `--documents` more docs instead of wiping the dataset.
 - `info` prints the endpoints and credentials for the current environment.
 - `logs` prints the container logs (`--service all|minio|ea-nodeN`, `--tail N`).
 - `bundle` zips the logs, config and cluster state into a support bundle you
   can share.
-- `down` stops the containers. `--purge` also deletes the volumes (all data)
-  and the local state.
+- `down` removes the containers and keeps the data. `--purge` also deletes the
+  volumes (all data) and the local state.
+
+All of these work on the last environment you used `up` or `start` on. Pass
+`--project` to pick a different one.
 
 Run `./ea_repro.py <command> -h` for the full list of flags.
 
@@ -168,15 +177,16 @@ Run `./ea_repro.py <command> -h` for the full list of flags.
 - `--analytics-ramsize` (default `2048`) is the Analytics (cbas) memory quota
   in MiB, with a minimum of 1024. This is the setting that matters for EA
   sizing.
-- `--partitions` (default `2`) is the number of EA storage partitions in the
-  blob store.
+- `--partitions` (default `2`, maximum `1024`) is the number of EA storage
+  partitions in the blob store.
 - `--ea-cpus` (default unlimited) is the CPU limit per EA container.
 - `--ea-memory` (default unlimited) is the RAM limit per EA container, e.g.
   `6g`.
 
-> The KV/data service on EA only holds metadata and its quota is capped very
-> low (~100 MB). As such, there is deliberately no data quota flag, and
-> Analytics is the service you size.
+> The KV/data service on EA only holds metadata and its quota is capped at
+> 100 MiB. As such, there is deliberately no data quota flag, and Analytics is
+> the service you size. The tool sets the data quota to 100 MiB itself, because
+> EA otherwise reserves about half of the RAM for it.
 
 ## Dataset flags (`up` and `load`)
 
@@ -186,7 +196,8 @@ Run `./ea_repro.py <command> -h` for the full list of flags.
   The files are newline-delimited JSON, so the object count is
   ⌈documents ÷ docs-per-file⌉.
 - `--payload-bytes` (default `0`) adds padding bytes to each document, to make
-  the objects bigger on disk for repros that depend on size.
+  the objects bigger on disk for repros that depend on size. The maximum is
+  31,900,000, as EA rejects records above 32,000,000 bytes.
 
 Each generated document looks like this:
 
@@ -207,7 +218,10 @@ so on). You can change the bases with `--ea-ui-port`, `--ea-query-port`,
 `--ea-username/--ea-password/--minio-user/--minio-password`.
 
 To run several separate environments at once, give each one a different
-`--project` and ports that do not overlap.
+`--project`. The ports move on to free ones by themselves. Then pass the same
+`--project` to `status`, `load`, `down` and so on, e.g.
+`./ea_repro.py status --project ea-repro-2`. The name can hold lower-case
+letters, digits and hyphens.
 
 ## Examples
 
@@ -231,7 +245,7 @@ echo 'SELECT AVG(age) FROM ext_data;' | ./ea_repro.py query -
 
 ## How it works, and the gotchas it handles
 
-This was tested against `couchbase/enterprise-analytics` 2.1.1 and
+This was tested against `couchbase/enterprise-analytics` 2.0.0, 2.1.0 and 2.1.1, and
 `minio/minio` (RELEASE.2025-09-07). The tool follows the provisioning order
 and workarounds below.
 
@@ -242,7 +256,7 @@ and workarounds below.
   key or secret flags, so EA reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
   from the container environment. The compose file sets these to the MinIO root
   credentials.
-- The order matters. For each node, `setting-enterprise-analytics --set` (which
+- The order matters. On the seed node, `setting-enterprise-analytics --set` (which
   points EA at MinIO and runs a live PutObject connectivity test) has to run
   before `cluster-init`. Note however, `cluster-init` rejects `--services` on EA
   and sizes cbas with `--cluster-analytics-ramsize`.
@@ -257,6 +271,13 @@ and workarounds below.
   is created with SQL++ `CREATE EXTERNAL COLLECTION … WITH {"format":"json"}`
   (newline-delimited JSON, several docs per object).
 
+- S3 links on EA 2.0. That version only uses virtual-host style for links
+  (`http://ea-data.minio:9000`). As such, MinIO runs with `MINIO_DOMAIN=minio`
+  and has a network alias for each bucket.
+- Cleaning up. `up` and `down` only touch containers and volumes that carry this
+  project's compose label. Other containers on the same network, e.g. the source
+  container that cbasLoad creates, are left alone.
+
 External collections are schema-on-read, so `COUNT(*)` scans the bucket again
 at query time and `load` changes show up straight away.
 
@@ -270,27 +291,78 @@ at query time and `load` changes show up straight away.
 - `requirements.txt` lists `boto3`.
 - `docker-compose.generated.yml` is written by `up` and deleted by
   `down --purge`.
-- `.ea_repro_state.json` holds the saved config for the running environment
-  and is deleted by `down --purge`.
+- `.ea_repro_state.json` holds the saved config for the current environment, and
+  `.ea_repro_state.<project>.json` holds one for each project. Both are deleted
+  by `down --purge`.
 
 ## Troubleshooting
 
+`up` checks its settings, the images and the ports before it removes anything,
+so a mistake in any of those leaves your existing environment as it was.
+
+Starting and stopping
+
 - `Docker daemon is not reachable`: start Docker Desktop and try again.
-- The EA container exits or will not initialise: Docker Desktop most likely has
-  too little RAM for the analytics quota. Lower `--analytics-ramsize` or give
-  Docker more memory.
-- Port already in use: `up` checks the host ports first and moves to the next
-  free ones automatically (e.g. 8091 becomes 8098 when Couchbase Server is
-  already running on 8091-8097), and prints a notice. The ports actually used
-  are shown in the summary, the endpoints panel and `status`. Pass
-  `--strict-ports` to fail instead, or set explicit `--*-port` bases or a
-  different `--project`.
-- The count does not match what you asked for after `load`: S3 listing can lag
-  behind, so run `status` again.
-- `Selected storage location already contains a topology`: a joining node found
-  an existing cluster topology in the shared EA storage prefix, which happens
-  when `up` runs against a MinIO volume left over from an earlier cluster. `up`
-  now resets the project's containers and volumes before provisioning, so a
-  fresh `up` clears this on its own. Blob storage is configured only on the seed
-  node, because the setting is cluster wide and the other nodes inherit it when
-  they join, so they must not point at the same prefix themselves.
+- The environment is gone after a reboot or a Docker Desktop restart: run
+  `start`. Do not run `up`, as that builds a new cluster and deletes the data.
+- `container ... is not running`: run `start`. If it stops again, then look at
+  `logs --service <name>`. An exit code of 137 in `docker ps -a` means that it
+  was killed, most likely because Docker ran out of memory.
+- `up` stopped half way: the containers are left in place so that you can use
+  `logs` or `bundle`. Then run `up` again, which starts from scratch.
+- `this cluster was never initialised`: an earlier `up` did not finish, so there
+  is nothing for `start` to bring back. Run `up` again.
+- `another command is already changing ...`: the UI and the command line are both
+  working on the same project. Wait for the first one to finish.
+- `No repro environment found`: the script and the `EA-Repro` binary each keep
+  their state in their own folder. Use the one that created the environment.
+- `The state file ... cannot be read`, or the state file was deleted: delete it
+  if it is still there, then run `down --purge --project <name>`. This removes
+  the containers and volumes without needing the state file.
+
+Memory and sizing
+
+- `--analytics-ramsize ... is too much`: EA allows quotas of up to 80% of the
+  node's RAM, or all but 1 GiB if that is more. Lower `--analytics-ramsize`,
+  raise `--ea-memory`, or give Docker more memory.
+- A warning that the nodes can use more than Docker has: this is only an
+  estimate, and other containers count as well. Check `docker stats` for
+  anything large that is not needed, e.g. a kind cluster.
+- `Record is too large`: a document is above EA's limit of 32,000,000 bytes.
+  Lower `--payload-bytes`.
+
+Ports and network
+
+- Port already in use: `up` and `start` move to the next free ports (e.g. 8091
+  becomes 8098 when Couchbase Server is already running on 8091-8097), and print
+  a notice. The ports in use are shown in the summary, the endpoints panel and
+  `info`. Pass `--strict-ports` to `up` to fail instead.
+- The UI opens on 8501 instead of 8500: something else is on 8500, most likely
+  another copy of the UI.
+- `only this tool's own page can do that` (HTTP 403): the UI only accepts
+  requests from its own page, on `localhost` or the `--host` address. This stops
+  other websites from controlling it.
+- A proxy or an `AWS_PROFILE` is set on your machine: the tool ignores both for
+  its own requests, as everything it calls is on localhost.
+
+Images
+
+- `could not pull ...`: check the tag, then the network, then `docker login`.
+- `Docker did not answer within 60s`: Docker's credential helper is stuck, e.g.
+  waiting on a locked keychain. Run the `docker pull` in a terminal to see any
+  prompt, or restart Docker Desktop.
+
+Data
+
+- The count does not match what you asked for after `load`: an earlier upload
+  may have been cut short, or something else wrote to the bucket. Run `load`
+  without `--append` to rebuild the dataset.
+- `Selected storage location already contains a topology`: a node found an
+  existing cluster in the EA storage prefix. This came from reusing an old MinIO
+  volume, and `up` now starts from new volumes. If you see it, then you are most
+  likely on an older copy of the tool, so rebuild the binary.
+
+Security
+
+- The support bundle has the EA and MinIO passwords removed. Still look through
+  it before you share it, as logs can hold host names and query text.

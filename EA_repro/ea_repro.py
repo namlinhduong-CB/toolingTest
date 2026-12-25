@@ -26,6 +26,8 @@ Typical use:
     ./ea_repro.py status
     ./ea_repro.py query 'SELECT VALUE COUNT(*) FROM ext_data;'
     ./ea_repro.py load --documents 250000        # reshape the dataset
+    ./ea_repro.py down                           # stop, but keep the data
+    ./ea_repro.py start                          # bring it back
     ./ea_repro.py down --purge                   # tear down and delete volumes
 
 Run `./ea_repro.py <command> -h` for per-command options.
@@ -34,18 +36,22 @@ Run `./ea_repro.py <command> -h` for per-command options.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, asdict, fields
 from pathlib import Path
 
 try:
@@ -83,6 +89,20 @@ MINIO_API_PORT = 9000
 MINIO_CONSOLE_PORT = 9001
 
 CBAS_CLI = "/opt/enterprise-analytics/bin/couchbase-cli"
+
+# EA will not take a data service quota above 100 MiB. If we leave it unset, EA
+# reserves roughly half of the RAM for it, which then counts against analytics.
+DATA_QUOTA_MIB = 100
+MAX_PARTITIONS = 1024
+# EA rejects any record above 32,000,000 bytes, so leave room for the other fields.
+MAX_PAYLOAD_BYTES = 31_900_000
+# Each S3 object is built in memory before it is uploaded.
+MAX_OBJECT_BYTES = 1024 ** 3
+
+# Compose puts this label on everything it creates. We match on it, and never on
+# the container name, as "ea-repro-" also matches "ea-repro-2-minio" and
+# containers from other tools (e.g. cbasLoad's "ea-repro-cbsource").
+PROJECT_LABEL = "com.docker.compose.project"
 
 
 # --------------------------------------------------------------------------- #
@@ -170,14 +190,44 @@ class Config:
     minio_cpus: float = 0.0
     minio_memory: str = ""
 
-    def save(self) -> None:
-        STATE_FILE.write_text(json.dumps(asdict(self), indent=2))
+    def save(self, *, make_current: bool = True) -> None:
+        """Save the config under its project, and as the current environment.
+
+        STATE_FILE is the environment that commands use when --project is left
+        out. cbasLoad reads it as well.
+        """
+        text = json.dumps(asdict(self), indent=2)
+        project_state_file(self.project).write_text(text)
+        if make_current or current_project() == self.project:
+            STATE_FILE.write_text(text)
 
     @classmethod
-    def load(cls) -> "Config":
-        if not STATE_FILE.exists():
-            die("No repro environment found. Run `ea_repro.py up` first.")
-        return cls(**json.loads(STATE_FILE.read_text()))
+    def load(cls, project: "str | None" = None) -> "Config":
+        path = STATE_FILE
+        if project and current_project() != project:
+            path = project_state_file(project)
+        if not path.exists():
+            known = known_projects()
+            if project and known:
+                die(f"No environment called '{project}' in {HERE}. "
+                    f"Known: {', '.join(known)}.")
+            if known:
+                die(f"No current environment. Pick one with --project "
+                    f"({', '.join(known)}).")
+            die(f"No repro environment found in {HERE}. Run `up` first. The "
+                f"script and the EA-Repro binary each keep their own state, so "
+                f"use the one that created the environment.")
+        try:
+            raw = json.loads(path.read_text())
+            if not isinstance(raw, dict):
+                raise ValueError("not a JSON object")
+            names = {f.name for f in fields(cls)}
+            # Ignore settings that this version of the tool does not know.
+            return cls(**{k: v for k, v in raw.items() if k in names})
+        except (ValueError, TypeError) as e:
+            die(f"The state file {path} cannot be read ({e}). Delete it, then run "
+                f"`down --purge --project {project or 'ea-repro'}` to remove what "
+                f"is left in Docker.")
 
     # derived ----------------------------------------------------------------
     def node_names(self) -> list[str]:
@@ -206,6 +256,50 @@ class Config:
         return f"http://localhost:{self.minio_api_host}"
 
 
+def project_state_file(project: str) -> Path:
+    return HERE / f".ea_repro_state.{project}.json"
+
+
+def known_projects() -> list[str]:
+    pre, post = ".ea_repro_state.", ".json"
+    return sorted(p.name[len(pre):-len(post)]
+                  for p in HERE.glob(".ea_repro_state.*.json"))
+
+
+def current_project() -> "str | None":
+    try:
+        return json.loads(STATE_FILE.read_text()).get("project")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def forget_project(project: str) -> None:
+    """Delete the saved state (and the compose file, if it is this project's)."""
+    was_current = current_project() == project
+    project_state_file(project).unlink(missing_ok=True)
+    if was_current:
+        STATE_FILE.unlink(missing_ok=True)
+        COMPOSE_FILE.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def project_lock(project: str):
+    """Stop two commands from changing the same project at the same time."""
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        yield
+        return
+    path = Path(tempfile.gettempdir()) / f"ea-repro-{project}.lock"
+    with open(path, "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            die(f"another command is already changing '{project}' (from the UI or "
+                f"another terminal). Wait for it to finish and try again.")
+        yield
+
+
 # --------------------------------------------------------------------------- #
 # Shell / docker helpers
 # --------------------------------------------------------------------------- #
@@ -224,14 +318,31 @@ def run(cmd: list[str], *, check: bool = True, capture: bool = False,
 
 
 def _port_free(port: int) -> bool:
-    """True if we can bind the host port, i.e. nothing else is holding it."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    """True if nothing on this host is listening on the port.
+
+    Loopback is checked separately. macOS lets us bind 0.0.0.0 whilst another
+    process holds 127.0.0.1 or ::1, and that process would then get our requests.
+    """
+    for family, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET, "127.0.0.1"),
+                         (socket.AF_INET6, "::"), (socket.AF_INET6, "::1")):
         try:
-            s.bind(("0.0.0.0", port))
-            return True
-        except OSError:
-            return False
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if family == socket.AF_INET6:
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                s.bind((addr, port))
+        except OSError as e:
+            if e.errno in (errno.EADDRINUSE, errno.EACCES):
+                return False
+            # Anything else means the address is not available here (e.g. no IPv6).
+    return True
+
+
+def _own_ports(project: str) -> set[int]:
+    """Host ports published by this project's own containers."""
+    r = run(["docker", "ps", "--filter", f"label={PROJECT_LABEL}={project}",
+             "--format", "{{.Ports}}"], check=False, capture=True, quiet=True)
+    return {int(p) for p in re.findall(r":(\d+)->", r.stdout or "")}
 
 
 def preflight_ports(cfg: Config, strict: bool) -> None:
@@ -240,25 +351,33 @@ def preflight_ports(cfg: Config, strict: bool) -> None:
     EA node i uses <base> + (i-1)*10, so we move the base up until every node's
     port in the range is free, which keeps the offset scheme intact. MinIO only
     needs single ports. Ports already picked are reserved, so the four ranges
-    never overlap.
+    never overlap. Ports held by this project's own containers count as free, as
+    those containers are about to be replaced.
     """
     reserved: set[int] = set()
+    own = _own_ports(cfg.project)
+
+    def usable(p: int) -> bool:
+        return p not in reserved and (p in own or _port_free(p))
 
     def take_base(preferred: int, count: int, step: int, label: str) -> int:
         base = preferred
         while True:
             ports = [base + i * step for i in range(count)]
-            if all(p not in reserved and _port_free(p) for p in ports):
+            if ports[-1] > 65535:
+                die(f"no free host ports for {label} from {preferred} upwards "
+                    f"({count} needed). Pass a lower --*-port.")
+            if all(usable(p) for p in ports):
                 reserved.update(ports)
                 if base != preferred:
                     warn(f"host port {preferred} for {label} is in use → "
                          f"using {base} instead")
                 return base
             if strict:
-                busy = next(p for p in ports if p in reserved or not _port_free(p))
+                busy = next(p for p in ports if not usable(p))
                 die(f"host port {busy} for {label} is already in use. Free it, "
-                    f"pass a different --*-port, or use --project — or drop "
-                    f"--strict-ports to auto-pick.")
+                    f"pass a different --*-port, or drop --strict-ports to "
+                    f"auto-pick.")
             base += 1
 
     cfg.ea_ui_host_base = take_base(cfg.ea_ui_host_base, cfg.nodes, 10, "EA UI")
@@ -282,6 +401,32 @@ def compose(cfg: Config, args: list[str], *, check: bool = True,
             capture: bool = False, quiet: bool = False) -> subprocess.CompletedProcess:
     base = ["docker", "compose", "-f", str(COMPOSE_FILE), "-p", cfg.project]
     return run(base + args, check=check, capture=capture, quiet=quiet)
+
+
+def write_compose(cfg: Config) -> None:
+    COMPOSE_FILE.write_text(render_compose(cfg))
+
+
+def container_state(cname: str) -> str:
+    """Docker's state for a container ('running', 'exited' and so on), or 'missing'."""
+    r = run(["docker", "inspect", "-f", "{{.State.Status}}", cname],
+            check=False, capture=True, quiet=True)
+    return (r.stdout or "").strip() if r.returncode == 0 else "missing"
+
+
+def require_running(cfg: Config, service: str) -> None:
+    """Stop straight away if a container has died, rather than waiting it out."""
+    cname = cfg.container(service)
+    state = container_state(cname)
+    if state == "missing":
+        die(f"container {cname} does not exist. Run `start` if you used `down`, "
+            f"or `up` to build a new environment.")
+    if state in ("exited", "dead", "restarting"):
+        r = run(["docker", "logs", "--tail", "8", cname],
+                check=False, capture=True, quiet=True)
+        tail = ((r.stdout or "") + (r.stderr or "")).strip()
+        die(f"container {cname} is not running (state: {state}). Run `start` to "
+            f"bring it back. Last log lines:\n{tail or '(none)'}")
 
 
 def docker_exec(cfg: Config, service: str, argv: list[str], *,
@@ -316,10 +461,15 @@ def _limits_block(cpus: float, memory: str, indent: str) -> str:
     return ("\n" + "\n".join(lines)) if lines else ""
 
 
+def _yq(value: str) -> str:
+    """Quote a value for the compose file, so that '#', ':' and '$' are kept."""
+    return json.dumps(value).replace("$", "$$")
+
+
 def render_compose(cfg: Config) -> str:
     """Render the docker-compose YAML. Built by hand to avoid a PyYAML dependency."""
     parts: list[str] = []
-    parts.append("# Generated by ea_repro.py — do not edit by hand.")
+    parts.append("# Generated by ea_repro.py - do not edit by hand.")
     parts.append(f"# project: {cfg.project}")
     parts.append("name: " + cfg.project)
     parts.append("services:")
@@ -330,8 +480,16 @@ def render_compose(cfg: Config) -> str:
     parts.append(f"    container_name: {cfg.container('minio')}")
     parts.append('    command: server /data --console-address ":9001"')
     parts.append("    environment:")
-    parts.append(f"      MINIO_ROOT_USER: {cfg.minio_user}")
-    parts.append(f"      MINIO_ROOT_PASSWORD: {cfg.minio_password}")
+    parts.append(f"      MINIO_ROOT_USER: {_yq(cfg.minio_user)}")
+    parts.append(f"      MINIO_ROOT_PASSWORD: {_yq(cfg.minio_password)}")
+    # EA 2.0 only uses virtual-host style for S3 links (http://<bucket>.minio),
+    # so MinIO has to answer to those names. Path-style requests still work.
+    parts.append("      MINIO_DOMAIN: minio")
+    parts.append("    networks:")
+    parts.append("      default:")
+    parts.append("        aliases:")
+    for bucket in (cfg.storage_bucket, cfg.data_bucket):
+        parts.append(f"          - {bucket}.minio")
     parts.append("    ports:")
     parts.append(f'      - "{cfg.minio_api_host}:{MINIO_API_PORT}"')
     parts.append(f'      - "{cfg.minio_console_host}:{MINIO_CONSOLE_PORT}"')
@@ -364,8 +522,8 @@ def render_compose(cfg: Config) -> str:
         parts.append("    environment:")
         # Blob store credentials for EA's own columnar storage. There is no CLI
         # flag for these, so they go in the environment.
-        parts.append(f"      AWS_ACCESS_KEY_ID: {cfg.minio_user}")
-        parts.append(f"      AWS_SECRET_ACCESS_KEY: {cfg.minio_password}")
+        parts.append(f"      AWS_ACCESS_KEY_ID: {_yq(cfg.minio_user)}")
+        parts.append(f"      AWS_SECRET_ACCESS_KEY: {_yq(cfg.minio_password)}")
         parts.append(f"      AWS_REGION: {cfg.region}")
         parts.append("    ports:")
         parts.append(f'      - "{cfg.ui_host_port(i)}:{EA_UI_PORT}"')
@@ -393,6 +551,10 @@ def render_compose(cfg: Config) -> str:
 # REST helpers (EA management and analytics query)
 # --------------------------------------------------------------------------- #
 
+# Everything we call is on localhost, so ignore HTTP_PROXY and system proxies.
+_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _basic_auth_header(cfg: Config) -> dict:
     import base64
     token = base64.b64encode(
@@ -404,7 +566,7 @@ def _basic_auth_header(cfg: Config) -> dict:
 def rest_get(cfg: Config, node_idx: int, path: str, timeout: float = 10.0):
     url = f"http://localhost:{cfg.ui_host_port(node_idx)}{path}"
     req = urllib.request.Request(url, headers=_basic_auth_header(cfg))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _HTTP.open(req, timeout=timeout) as resp:
         return resp.status, resp.read().decode()
 
 
@@ -417,7 +579,7 @@ def analytics_query(cfg: Config, statement: str, node_idx: int = 1,
     headers["Content-Type"] = "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=data, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _HTTP.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")
@@ -439,7 +601,8 @@ def query_or_die(cfg: Config, statement: str, node_idx: int = 1) -> list:
 # Wait helpers
 # --------------------------------------------------------------------------- #
 
-def wait_for(desc: str, fn, *, timeout: float, interval: float = 3.0) -> None:
+def wait_for(desc: str, fn, *, timeout: float, interval: float = 3.0,
+             guard=None) -> None:
     info(f"waiting for {desc} (up to {int(timeout)}s)…")
     start = time.time()
     last_err = ""
@@ -450,6 +613,8 @@ def wait_for(desc: str, fn, *, timeout: float, interval: float = 3.0) -> None:
                 return
         except Exception as e:  # noqa: BLE001
             last_err = str(e)
+        if guard:
+            guard()  # exits if there is no point in waiting any longer
         time.sleep(interval)
     die(f"timed out waiting for {desc}. Last error: {last_err or 'n/a'}")
 
@@ -463,7 +628,8 @@ def wait_ea_ui(cfg: Config, node_idx: int, timeout: float = 180.0) -> None:
             return e.code in (200, 401)  # up, but may need auth
         except Exception:
             return False
-    wait_for(f"EA node{node_idx} web console", check, timeout=timeout)
+    wait_for(f"EA node{node_idx} web console", check, timeout=timeout,
+             guard=lambda: require_running(cfg, f"ea-node{node_idx}"))
 
 
 def wait_cluster_healthy(cfg: Config, timeout: float = 180.0) -> None:
@@ -473,33 +639,62 @@ def wait_cluster_healthy(cfg: Config, timeout: float = 180.0) -> None:
         nodes = d.get("nodes", [])
         return bool(nodes) and all(n.get("status") == "healthy" for n in nodes) \
             and len(nodes) == cfg.nodes
-    wait_for("cluster healthy", check, timeout=timeout)
+    wait_for("cluster healthy", check, timeout=timeout,
+             guard=lambda: [require_running(cfg, n) for n in cfg.node_names()])
 
 
 def wait_analytics_ready(cfg: Config, timeout: float = 240.0) -> None:
     def check():
         resp = analytics_query(cfg, "SELECT 1 AS ok;", timeout=8)
         return resp.get("status") == "success"
-    wait_for("analytics query service", check, timeout=timeout)
+    wait_for("analytics query service", check, timeout=timeout,
+             guard=lambda: require_running(cfg, "ea-node1"))
 
 
 # --------------------------------------------------------------------------- #
 # S3 / MinIO helpers
 # --------------------------------------------------------------------------- #
 
+@contextlib.contextmanager
+def _without_aws_profile():
+    """Hide the engineer's own AWS setup whilst boto3 builds the MinIO client.
+
+    A stale AWS_PROFILE or a broken ~/.aws/config would otherwise stop boto3,
+    even though we pass the credentials explicitly.
+    """
+    override = {"AWS_PROFILE": None, "AWS_DEFAULT_PROFILE": None,
+                "AWS_CONFIG_FILE": os.devnull,
+                "AWS_SHARED_CREDENTIALS_FILE": os.devnull}
+    saved = {k: os.environ.get(k) for k in override}
+
+    def apply(env: dict) -> None:
+        for k, v in env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    apply(override)
+    try:
+        yield
+    finally:
+        apply(saved)
+
+
 def s3_client(cfg: Config):
-    return boto3.client(
-        "s3",
-        endpoint_url=cfg.minio_endpoint_host(),
-        aws_access_key_id=cfg.minio_user,
-        aws_secret_access_key=cfg.minio_password,
-        region_name=cfg.region,
-        config=BotoConfig(
-            signature_version="s3v4",
-            s3={"addressing_style": "path"},
-            retries={"max_attempts": 5, "mode": "standard"},
-        ),
-    )
+    with _without_aws_profile():
+        return boto3.session.Session().client(
+            "s3",
+            endpoint_url=cfg.minio_endpoint_host(),
+            aws_access_key_id=cfg.minio_user,
+            aws_secret_access_key=cfg.minio_password,
+            region_name=cfg.region,
+            config=BotoConfig(
+                signature_version="s3v4",
+                s3={"addressing_style": "path"},
+                retries={"max_attempts": 5, "mode": "standard"},
+                proxies={},
+            ),
+        )
 
 
 def wait_minio(cfg: Config, timeout: float = 120.0) -> None:
@@ -507,9 +702,10 @@ def wait_minio(cfg: Config, timeout: float = 120.0) -> None:
         req = urllib.request.Request(
             f"{cfg.minio_endpoint_host()}/minio/health/live"
         )
-        with urllib.request.urlopen(req, timeout=4) as resp:
+        with _HTTP.open(req, timeout=4) as resp:
             return resp.status == 200
-    wait_for("MinIO", check, timeout=timeout)
+    wait_for("MinIO", check, timeout=timeout,
+             guard=lambda: require_running(cfg, "minio"))
 
 
 def ensure_buckets(cfg: Config) -> None:
@@ -542,8 +738,25 @@ def _make_doc(n: int, payload_bytes: int) -> dict:
     return doc
 
 
-def generate_and_upload(cfg: Config, *, wipe: bool = True) -> int:
-    """Generate `cfg.documents` NDJSON docs into the data bucket and return the count."""
+def _next_part(s3, bucket: str, prefix: str) -> int:
+    """The first part number that is not used yet under the prefix."""
+    last = -1
+    for page in s3.get_paginator("list_objects_v2").paginate(
+            Bucket=bucket, Prefix=f"{prefix}/part-"):
+        for obj in page.get("Contents", []):
+            m = re.search(r"part-(\d+)\.json$", obj["Key"])
+            if m:
+                last = max(last, int(m.group(1)))
+    return last + 1
+
+
+def generate_and_upload(cfg: Config, *, total: "int | None" = None,
+                        first_id: int = 0, wipe: bool = True) -> int:
+    """Generate NDJSON docs into the data bucket and return how many were written.
+
+    When appending (wipe=False), the ids carry on from `first_id` and the objects
+    from the next free part number, so nothing already there is overwritten.
+    """
     s3 = s3_client(cfg)
     prefix = cfg.data_prefix.strip("/")
 
@@ -551,7 +764,8 @@ def generate_and_upload(cfg: Config, *, wipe: bool = True) -> int:
         info(f"clearing s3://{cfg.data_bucket}/{prefix}/ …")
         _delete_prefix(s3, cfg.data_bucket, prefix + "/")
 
-    total = cfg.documents
+    total = cfg.documents if total is None else total
+    first_part = 0 if wipe else _next_part(s3, cfg.data_bucket, prefix)
     per = max(1, cfg.docs_per_file)
     n_files = math.ceil(total / per)
     info(f"generating {total:,} docs across {n_files:,} object(s) "
@@ -563,11 +777,11 @@ def generate_and_upload(cfg: Config, *, wipe: bool = True) -> int:
         lines = []
         start = fi * per
         end = min(start + per, total)
-        for n in range(start, end):
+        for n in range(first_id + start, first_id + end):
             lines.append(json.dumps(_make_doc(n, cfg.payload_bytes),
                                     separators=(",", ":")))
         body = ("\n".join(lines) + "\n").encode()
-        key = f"{prefix}/part-{fi:06d}.json"
+        key = f"{prefix}/part-{first_part + fi:06d}.json"
         s3.put_object(Bucket=cfg.data_bucket, Key=key, Body=body)
         written += (end - start)
         if n_files >= 10 and (fi + 1) % max(1, n_files // 10) == 0:
@@ -631,13 +845,14 @@ def node_init_hostname(cfg: Config, service: str) -> None:
 
 def cluster_init(cfg: Config, service: str) -> None:
     # On Enterprise Analytics the KV/data service only holds metadata and its
-    # quota is capped very low (~100MB), so we do not pass --cluster-ramsize.
-    # The analytics (cbas) quota is the one that matters for sizing.
+    # quota is capped at 100 MiB, so the analytics (cbas) quota is the one that
+    # matters for sizing. We still have to set the data quota, see DATA_QUOTA_MIB.
     argv = [
         "cluster-init",
         "--cluster-username", cfg.ea_username,
         "--cluster-password", cfg.ea_password,
         "--cluster-analytics-ramsize", str(cfg.analytics_ramsize),
+        "--cluster-ramsize", str(DATA_QUOTA_MIB),
         "--cluster-name", cfg.project,
     ]
     # cluster-init establishes credentials, so -u/-p are not needed here.
@@ -728,48 +943,119 @@ def verify_count(cfg: Config) -> int:
 # Commands
 # --------------------------------------------------------------------------- #
 
-def reset_project(cfg: Config) -> bool:
-    """Remove any prior containers, volumes and network for this project.
+def _project_resources(project: str) -> "tuple[list[str], list[str]]":
+    """Names of the containers and volumes that compose created for a project."""
+    def ls(cmd: list[str]) -> list[str]:
+        r = run([*cmd, "--filter", f"label={PROJECT_LABEL}={project}"],
+                check=False, capture=True, quiet=True)
+        return (r.stdout or "").split()
+    return (ls(["docker", "ps", "-a", "--format", "{{.Names}}"]),
+            ls(["docker", "volume", "ls", "--format", "{{.Name}}"]))
+
+
+def reset_project(cfg: Config) -> None:
+    """Remove this project's own containers and volumes.
 
     `up` always provisions a fresh cluster, so a reused MinIO volume must not be
     allowed to carry a stale topology (which makes joining nodes fail with
-    "storage location already contains a topology"). Returns True if it removed
-    anything.
+    "storage location already contains a topology"). The network is kept, as
+    containers from other tools may be attached to it.
     """
-    ps = run(["docker", "ps", "-aq", "--filter", f"name={cfg.project}-"],
-             check=False, capture=True, quiet=True)
-    ids = [x for x in (ps.stdout or "").split() if x]
-    vl = run(["docker", "volume", "ls", "--format", "{{.Name}}"],
-             check=False, capture=True, quiet=True)
-    vols = [v for v in (vl.stdout or "").split() if v.startswith(cfg.project + "_")]
-    if not ids and not vols:
-        return False
-    if ids:
-        run(["docker", "rm", "-f", *ids], check=False, capture=True, quiet=True)
-    if vols:
-        run(["docker", "volume", "rm", *vols], check=False, capture=True, quiet=True)
-    run(["docker", "network", "rm", f"{cfg.project}_default"],
-        check=False, capture=True, quiet=True)
-    return True
+    names, vols = _project_resources(cfg.project)
+    for what, cmd, items in (("containers", ["docker", "rm", "-f"], names),
+                             ("volumes", ["docker", "volume", "rm"], vols)):
+        if not items:
+            continue
+        r = run([*cmd, *items], check=False, capture=True, quiet=True)
+        if r.returncode != 0:
+            die(f"could not remove the old {what}:\n{(r.stderr or '').strip()}")
+
+
+def foreign_containers(cfg: Config) -> list[str]:
+    """Containers on this project's network that the tool did not create."""
+    r = run(["docker", "ps", "-a", "--filter", f"network={cfg.project}_default",
+             "--format", "{{.Names}}"], check=False, capture=True, quiet=True)
+    own, _ = _project_resources(cfg.project)
+    return [n for n in (r.stdout or "").split() if n not in own]
+
+
+def check_container_names(cfg: Config) -> None:
+    """Stop if someone else's container already has a name that we need."""
+    own, _ = _project_resources(cfg.project)
+    for name in [cfg.container(s) for s in ["minio", *cfg.node_names()]]:
+        if name not in own and container_state(name) != "missing":
+            die(f"a container called {name} already exists and was not created by "
+                f"this tool. Rename or remove it, or pass a different --project.")
+
+
+def ensure_images(cfg: Config) -> None:
+    """Pull any missing image before the old environment is touched."""
+    for image in (cfg.minio_image, cfg.ea_image):
+        r = run(["docker", "image", "inspect", image], check=False,
+                capture=True, quiet=True)
+        if r.returncode == 0:
+            continue
+        # A stuck credential helper (e.g. a locked keychain) makes `docker pull`
+        # hang without a word, so check that we get an answer first. A plain
+        # failure is left to `docker pull`, which has the better error message.
+        info(f"looking up {image} …")
+        try:
+            subprocess.run(["docker", "manifest", "inspect", image], timeout=60,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            die(f"Docker did not answer within 60s when looking up {image}. Its "
+                f"credential helper may be stuck. Run `docker pull {image}` in a "
+                f"terminal, or restart Docker Desktop. Nothing has been changed.")
+        info(f"pulling {image} …")
+        if run(["docker", "pull", image], check=False).returncode != 0:
+            die(f"could not pull {image}. Check the tag, your network and `docker "
+                f"login`. Nothing has been changed.")
+
+
+def confirm_reset(cfg: Config, force: bool) -> None:
+    names, vols = _project_resources(cfg.project)
+    if not names and not vols:
+        return
+    warn(f"'{cfg.project}' already exists. `up` deletes it and all of its data "
+         f"({len(names)} container(s), {len(vols)} volume(s)), then builds a new "
+         f"one. Use `start` to bring it back instead, or --project to keep both.")
+    if not force and sys.stdin.isatty():
+        try:
+            answer = input("Delete it and carry on? [y/N] ")
+        except EOFError:  # Ctrl+D
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            die("nothing changed.")
 
 
 def cmd_up(cfg: Config, args) -> None:
-    require_docker()
+    # Everything that can fail on bad input runs before the old environment is
+    # removed, so a typo never costs anyone a working repro.
     _validate_sizing(cfg)
+    require_docker()
+    with project_lock(cfg.project):
+        _check_docker_memory(cfg)
+        check_container_names(cfg)
+        ensure_images(cfg)
+        preflight_ports(cfg, strict=args.strict_ports)
+        confirm_reset(cfg, args.force)
+        cfg.save()
+        write_compose(cfg)
+        reset_project(cfg)
+        try:
+            _provision(cfg)
+        except (SystemExit, subprocess.CalledProcessError):
+            warn("`up` did not finish. The containers were left in place so you can "
+                 "look at them with `logs` or `bundle`. Running `up` again starts "
+                 "from scratch, and `down --purge` removes everything.")
+            raise
 
-    # Always start fresh so a reused volume cannot carry a stale topology.
-    if reset_project(cfg):
-        warn(f"reset the existing '{cfg.project}' environment for a clean "
-             f"provision (use --project to run several side by side)")
 
-    preflight_ports(cfg, strict=getattr(args, "strict_ports", False))
-
+def _provision(cfg: Config) -> None:
     step("1/8  Rendering docker-compose")
-    COMPOSE_FILE.write_text(render_compose(cfg))
     ok(f"wrote {COMPOSE_FILE.name}")
-    cfg.save()
 
-    step("2/8  Pulling images & starting containers")
+    step("2/8  Starting containers")
     compose(cfg, ["up", "-d", "--remove-orphans"])
 
     step("3/8  Waiting for MinIO & creating buckets")
@@ -808,24 +1094,75 @@ def cmd_up(cfg: Config, args) -> None:
     _print_summary(cfg, uploaded, counted)
 
 
-def cmd_down(cfg: Config, args) -> None:
+def cmd_down(args) -> None:
     require_docker()
-    if not COMPOSE_FILE.exists():
-        die("No generated compose file found; nothing to tear down.")
-    extra = ["-v"] if args.purge else []
-    compose(cfg, ["down", "--remove-orphans"] + extra)
-    if args.purge:
-        STATE_FILE.unlink(missing_ok=True)
-        COMPOSE_FILE.unlink(missing_ok=True)
-        ok("environment removed (containers + volumes + state).")
+    no_state = args.project and args.project != current_project() \
+        and args.project not in known_projects()
+    if args.purge and no_state:
+        # The state file is gone, but the containers may still be there.
+        cfg = Config(project=args.project)
+        _validate_project(cfg.project)
+        if not any(_project_resources(cfg.project)):
+            die(f"nothing in Docker belongs to a project called '{cfg.project}'.")
     else:
-        ok("containers stopped (volumes kept — use `--purge` to delete data).")
+        cfg = Config.load(args.project)
+    with project_lock(cfg.project):
+        others = foreign_containers(cfg)
+        if args.purge:
+            reset_project(cfg)
+            if not others:
+                run(["docker", "network", "rm", f"{cfg.project}_default"],
+                    check=False, capture=True, quiet=True)
+            forget_project(cfg.project)
+            ok("environment removed (containers + volumes + state).")
+        else:
+            # Stop and remove the containers only. Compose would remove the
+            # network too, and stopped containers from other tools need it.
+            names, _ = _project_resources(cfg.project)
+            if names:
+                run(["docker", "stop", *names], check=False, capture=True, quiet=True)
+                run(["docker", "rm", *names], capture=True, quiet=True)
+            ok("containers stopped (volumes kept). Use `start` to bring them back, "
+               "or `down --purge` to delete the data.")
+        if others:
+            warn(f"left alone, as this tool did not create them: {', '.join(others)}")
+
+
+def cmd_start(cfg: Config, args) -> None:
+    """Bring an environment back after `down`, a reboot or a Docker restart."""
+    require_docker()
+    with project_lock(cfg.project):
+        _, vols = _project_resources(cfg.project)
+        if not vols:
+            die(f"'{cfg.project}' has no volumes left, so there is nothing to start. "
+                f"Run `up` to build a new one.")
+        ensure_images(cfg)
+        preflight_ports(cfg, strict=False)
+        cfg.save()
+        write_compose(cfg)
+        step("Starting containers")
+        compose(cfg, ["up", "-d"])
+        wait_minio(cfg)
+        for i in range(1, cfg.nodes + 1):
+            wait_ea_ui(cfg, i)
+        _, body = rest_get(cfg, 1, "/pools")
+        if not json.loads(body).get("pools"):
+            die("this cluster was never initialised, as its `up` did not finish. "
+                "Run `up` again.")
+        wait_cluster_healthy(cfg)
+        wait_analytics_ready(cfg)
+    _print_summary(cfg, None, None, brief=True)
 
 
 def cmd_status(cfg: Config, args) -> None:
     require_docker()
     step("Containers")
-    compose(cfg, ["ps"], check=False)
+    run(["docker", "ps", "-a", "--filter", f"label={PROJECT_LABEL}={cfg.project}",
+         "--format", "table {{.Names}}\t{{.Status}}\t{{.Ports}}"],
+        check=False, quiet=True)
+    if not _project_resources(cfg.project)[0]:
+        warn("no containers. Run `start` to bring the environment back.")
+        return
 
     step("Cluster")
     try:
@@ -859,34 +1196,47 @@ def cmd_status(cfg: Config, args) -> None:
 def cmd_load(cfg: Config, args) -> None:
     """Change the S3 dataset (doc count or size) without rebuilding the cluster."""
     require_docker()
-    if args.documents is not None:
-        cfg.documents = args.documents
+    if args.append and args.documents is None:
+        die("--append needs --documents, the number of docs to add.")
+    before = cfg.documents if args.append else 0
+    adding = cfg.documents if args.documents is None else args.documents
     if args.docs_per_file is not None:
         cfg.docs_per_file = args.docs_per_file
     if args.payload_bytes is not None:
         cfg.payload_bytes = args.payload_bytes
+    cfg.documents = adding
     _validate_dataset(cfg)
-    cfg.save()
+    cfg.documents = before + adding
 
-    wait_minio(cfg)
-    uploaded = generate_and_upload(cfg, wipe=not args.append)
+    with project_lock(cfg.project):
+        for name in ["minio", *cfg.node_names()]:
+            require_running(cfg, name)
+        wait_minio(cfg)
+        uploaded = generate_and_upload(cfg, total=adding, first_id=before,
+                                       wipe=not args.append)
+        cfg.save(make_current=False)
 
-    # Make sure the link and collection exist, then count again.
-    info("refreshing link & external collection…")
-    create_link(cfg)
-    create_external_collection(cfg)
-    counted = verify_count(cfg)
+        # Make sure the link and collection exist, then count again.
+        info("refreshing link & external collection…")
+        create_link(cfg)
+        create_external_collection(cfg)
+        counted = verify_count(cfg)
     ok(f"uploaded {uploaded:,} docs; external collection reports "
        f"{counted:,} docs.")
-    if not args.append and counted != cfg.documents:
-        warn(f"count ({counted:,}) != requested ({cfg.documents:,}). "
-             f"S3 listing may be eventually consistent; re-run `status`.")
+    if counted != cfg.documents:
+        warn(f"count ({counted:,}) != expected ({cfg.documents:,}). An earlier "
+             f"upload may have been cut short, or something else wrote to the "
+             f"bucket. Run `load` without --append to rebuild the dataset.")
 
 
 def cmd_query(cfg: Config, args) -> None:
     statement = args.statement
     if statement == "-" or statement is None:
+        if sys.stdin.isatty():
+            info("type a statement, then press Ctrl+D")
         statement = sys.stdin.read()
+    if not statement.strip():
+        die("the statement is empty.")
     resp = analytics_query(cfg, statement, timeout=args.timeout)
     print(json.dumps(resp, indent=2))
     if resp.get("status") != "success":
@@ -928,33 +1278,33 @@ def cmd_bundle(cfg: Config, args) -> None:
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     out_path = HERE / f"ea-repro-bundle-{cfg.project}-{ts}.zip"
 
+    # docker inspect, the compose file and the logs can all hold the passwords.
+    # Look for them as they are, and as JSON and the compose file escape them.
+    secrets = set()
+    for pw in filter(None, (cfg.ea_password, cfg.minio_password)):
+        secrets |= {pw, json.dumps(pw)[1:-1], _yq(pw)[1:-1]}
+
+    def redact(text: str) -> str:
+        for secret in sorted(secrets, key=len, reverse=True):
+            text = text.replace(secret, "***redacted***")
+        return text
+
     def cap(cmd: list[str]) -> str:
         r = run(cmd, check=False, capture=True, quiet=True)
-        return ((r.stdout or "") + (r.stderr or "")).rstrip() + "\n"
+        return redact(((r.stdout or "") + (r.stderr or "")).rstrip()) + "\n"
 
     info(f"collecting support bundle for project '{cfg.project}'…")
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
         # Generated compose file and the state with passwords redacted
-        if COMPOSE_FILE.exists():
-            z.write(COMPOSE_FILE, "docker-compose.generated.yml")
-        if STATE_FILE.exists():
-            try:
-                st = json.loads(STATE_FILE.read_text())
-                for k in ("ea_password", "minio_password"):
-                    if k in st:
-                        st[k] = "***redacted***"
-                z.writestr("state.redacted.json", json.dumps(st, indent=2))
-            except Exception:  # noqa: BLE001
-                pass
+        z.writestr("docker-compose.generated.yml", redact(render_compose(cfg)))
+        z.writestr("state.redacted.json", redact(json.dumps(asdict(cfg), indent=2)))
         # Host and Docker overview
         z.writestr("host/docker-version.txt", cap(["docker", "version"]))
         z.writestr("host/docker-ps.txt",
-                   cap(["docker", "ps", "-a", "--filter", f"name={cfg.project}-"]))
+                   cap(["docker", "ps", "-a", "--filter",
+                        f"label={PROJECT_LABEL}={cfg.project}"]))
         z.writestr("host/docker-images.txt",
                    cap(["docker", "images", "couchbase/enterprise-analytics"]))
-        z.writestr("host/compose-ps.txt",
-                   cap(["docker", "compose", "-f", str(COMPOSE_FILE),
-                        "-p", cfg.project, "ps"]) if COMPOSE_FILE.exists() else "")
         # Logs and docker inspect output for each container
         for name in ["minio"] + cfg.node_names():
             cname = cfg.container(name)
@@ -968,7 +1318,7 @@ def cmd_bundle(cfg: Config, args) -> None:
                              "/settings/analytics")]:
             try:
                 _, body = rest_get(cfg, 1, path, timeout=8)
-                z.writestr(f"cluster/{label}.json", body)
+                z.writestr(f"cluster/{label}.json", redact(body))
             except Exception as e:  # noqa: BLE001
                 z.writestr(f"cluster/{label}.error.txt", str(e))
         # Analytics dataset count (best effort)
@@ -988,42 +1338,92 @@ def cmd_bundle(cfg: Config, args) -> None:
 # Validation & summary
 # --------------------------------------------------------------------------- #
 
+def _validate_project(project: str) -> None:
+    # The name goes into container names, a DNS name and the compose project.
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?", project):
+        die(f"--project '{project}' is not valid. Use up to 40 lower-case letters, "
+            f"digits and hyphens, starting and ending with a letter or digit.")
+
+
 def _validate_dataset(cfg: Config) -> None:
     if cfg.documents < 0:
         die("--documents must be >= 0")
     if cfg.docs_per_file < 1:
         die("--docs-per-file must be >= 1")
-    if cfg.payload_bytes < 0:
-        die("--payload-bytes must be >= 0")
+    if not 0 <= cfg.payload_bytes <= MAX_PAYLOAD_BYTES:
+        die(f"--payload-bytes must be between 0 and {MAX_PAYLOAD_BYTES:,}, as EA "
+            f"rejects records above 32,000,000 bytes.")
+    doc_bytes = cfg.payload_bytes + 200
+    if min(cfg.documents, cfg.docs_per_file) * doc_bytes > MAX_OBJECT_BYTES:
+        die(f"each S3 object would be over 1 GiB. Lower --docs-per-file to "
+            f"{MAX_OBJECT_BYTES // doc_bytes:,} or less.")
+    total_gib = cfg.documents * doc_bytes / 1024 ** 3
+    if total_gib > 10:
+        warn(f"the dataset will take about {total_gib:.0f} GiB of Docker's disk.")
 
 
 def _validate_sizing(cfg: Config) -> None:
+    _validate_project(cfg.project)
     _validate_dataset(cfg)
     if cfg.nodes < 1:
         die("--nodes must be >= 1")
     if cfg.analytics_ramsize < 1024:
         die("--analytics-ramsize must be >= 1024 (MiB)")
-    if cfg.partitions < 1:
-        die("--partitions must be >= 1")
-    # Rough check that the container RAM is above the analytics quota plus overhead.
-    if cfg.ea_memory:
-        gib = _parse_mem_to_mib(cfg.ea_memory)
-        need = cfg.analytics_ramsize + 1024
-        if gib and gib < need:
-            warn(f"--ea-memory {cfg.ea_memory} (~{gib}MiB) is below the sum of "
-                 f"quotas + overhead (~{need}MiB); EA may fail to start.")
+    if not 1 <= cfg.partitions <= MAX_PARTITIONS:
+        die(f"--partitions must be between 1 and {MAX_PARTITIONS}")
+    if cfg.ea_cpus < 0:
+        die("--ea-cpus must be >= 0")
+    if cfg.ea_memory and not _parse_mem_to_mib(cfg.ea_memory):
+        die(f"--ea-memory '{cfg.ea_memory}' is not a size. Use e.g. 6g or 6144m.")
+    for flag, port in (("--ea-ui-port", cfg.ea_ui_host_base),
+                       ("--ea-query-port", cfg.ea_query_host_base),
+                       ("--minio-api-port", cfg.minio_api_host),
+                       ("--minio-console-port", cfg.minio_console_host)):
+        if not 1 <= port <= 65535:
+            die(f"{flag} must be between 1 and 65535")
+    for flag, value, least in (("--ea-username", cfg.ea_username, 1),
+                               ("--ea-password", cfg.ea_password, 6),
+                               ("--minio-user", cfg.minio_user, 3),
+                               ("--minio-password", cfg.minio_password, 8)):
+        if len(value) < least:
+            die(f"{flag} must be at least {least} character(s) long")
+        if value.startswith("-"):
+            die(f"{flag} cannot start with '-', as couchbase-cli reads it as an option")
+
+
+def _check_docker_memory(cfg: Config) -> None:
+    """Compare the sizing with what EA will accept and what Docker has."""
+    r = run(["docker", "info", "--format", "{{.MemTotal}}"],
+            check=False, capture=True, quiet=True)
+    try:
+        docker_mib = int((r.stdout or "").strip()) // 1024 ** 2
+    except ValueError:
+        return
+    if not docker_mib:
+        return
+    limit = _parse_mem_to_mib(cfg.ea_memory) if cfg.ea_memory else docker_mib
+    node_mib = min(limit, docker_mib)
+    # EA allows quotas up to 80% of the RAM, or all but 1 GiB if that is more.
+    most = max(int(node_mib * 0.8), node_mib - 1024) - DATA_QUOTA_MIB
+    if cfg.analytics_ramsize > most:
+        where = f"--ea-memory {cfg.ea_memory}" if limit <= docker_mib and cfg.ea_memory \
+            else f"Docker's {docker_mib} MiB of RAM"
+        die(f"--analytics-ramsize {cfg.analytics_ramsize} is too much for {where}. "
+            f"The most EA will accept there is {most} MiB.")
+    need = cfg.nodes * (cfg.analytics_ramsize + 1024)
+    if need > docker_mib:
+        warn(f"{cfg.nodes} node(s) can use about {need} MiB in total, but Docker has "
+             f"{docker_mib} MiB. Nodes may be killed under load. Lower --nodes or "
+             f"--analytics-ramsize, or give Docker more memory.")
 
 
 def _parse_mem_to_mib(s: str) -> int:
-    s = s.strip().lower()
-    try:
-        if s.endswith("g"):
-            return int(float(s[:-1]) * 1024)
-        if s.endswith("m"):
-            return int(float(s[:-1]))
-        return int(int(s) / (1024 * 1024))
-    except ValueError:
+    """Turn '6g', '6gb', '512m' or plain bytes into MiB. Returns 0 if not a size."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([bkmg]?)b?", s.strip().lower())
+    if not m:
         return 0
+    scale = {"": 1, "b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[m.group(2)]
+    return int(float(m.group(1)) * scale / 1024 ** 2)
 
 
 def _print_summary(cfg: Config, uploaded, counted, brief: bool = False) -> None:
@@ -1131,6 +1531,13 @@ def _cfg_from_up_args(args) -> Config:
     )
 
 
+def _line_count(text: str) -> int:
+    n = int(text)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ea_repro.py",
@@ -1144,49 +1551,64 @@ def build_parser() -> argparse.ArgumentParser:
                         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     _add_sizing_args(up)
     up.add_argument("--force", action="store_true",
-                    help="carry on even if a previous state exists")
+                    help="do not ask before replacing an existing environment")
     up.add_argument("--strict-ports", action="store_true",
                     help="fail on a busy host port instead of auto-picking a free one")
     up.set_defaults(func=lambda a: cmd_up(_cfg_from_up_args(a), a))
 
-    down = sub.add_parser("down", help="stop the environment")
+    # The other commands work on the last environment `up` or `start` was used on.
+    pick = argparse.ArgumentParser(add_help=False)
+    pick.add_argument("--project", default=None,
+                      help="which environment to use (default: the current one)")
+
+    down = sub.add_parser("down", help="stop the environment", parents=[pick])
     down.add_argument("--purge", action="store_true",
                       help="also delete volumes (all data) and state")
-    down.set_defaults(func=lambda a: cmd_down(Config.load(), a))
+    down.set_defaults(func=cmd_down)
 
-    st = sub.add_parser("status", help="show the containers, cluster and dataset")
-    st.set_defaults(func=lambda a: cmd_status(Config.load(), a))
+    sta = sub.add_parser("start", parents=[pick],
+                         help="bring the environment back after `down` or a reboot")
+    sta.set_defaults(func=lambda a: cmd_start(Config.load(a.project), a))
+
+    st = sub.add_parser("status", help="show the containers, cluster and dataset",
+                        parents=[pick])
+    st.set_defaults(func=lambda a: cmd_status(Config.load(a.project), a))
 
     ld = sub.add_parser("load", help="regenerate or resize the S3 dataset",
+                        parents=[pick],
                         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     ld.add_argument("--documents", type=int, default=None)
     ld.add_argument("--docs-per-file", type=int, default=None)
     ld.add_argument("--payload-bytes", type=int, default=None)
     ld.add_argument("--append", action="store_true",
                     help="add to existing objects instead of wiping first")
-    ld.set_defaults(func=lambda a: cmd_load(Config.load(), a))
+    ld.set_defaults(func=lambda a: cmd_load(Config.load(a.project), a))
 
-    q = sub.add_parser("query", help="run a SQL++ analytics statement")
+    q = sub.add_parser("query", help="run a SQL++ analytics statement",
+                       parents=[pick])
     q.add_argument("statement", nargs="?", default="-",
                    help="SQL++ statement (pass '-' or leave it out to read from stdin)")
     q.add_argument("--timeout", type=float, default=600.0)
-    q.set_defaults(func=lambda a: cmd_query(Config.load(), a))
+    q.set_defaults(func=lambda a: cmd_query(Config.load(a.project), a))
 
-    inf = sub.add_parser("info", help="print the endpoints and credentials")
-    inf.set_defaults(func=lambda a: cmd_info(Config.load(), a))
+    inf = sub.add_parser("info", help="print the endpoints and credentials",
+                         parents=[pick])
+    inf.set_defaults(func=lambda a: cmd_info(Config.load(a.project), a))
 
-    lg = sub.add_parser("logs", help="show container logs (EA nodes / MinIO)")
+    lg = sub.add_parser("logs", help="show container logs (EA nodes / MinIO)",
+                        parents=[pick])
     lg.add_argument("--service", default="all",
                     help="'all' (default), 'minio', or 'ea-nodeN'")
-    lg.add_argument("--tail", type=int, default=200,
+    lg.add_argument("--tail", type=_line_count, default=200,
                     help="lines per container (default: 200)")
-    lg.set_defaults(func=lambda a: cmd_logs(Config.load(), a))
+    lg.set_defaults(func=lambda a: cmd_logs(Config.load(a.project), a))
 
     bd = sub.add_parser("bundle",
-                        help="zip the logs, config and cluster state for a ticket")
-    bd.add_argument("--tail", type=int, default=2000,
+                        help="zip the logs, config and cluster state for a ticket",
+                        parents=[pick])
+    bd.add_argument("--tail", type=_line_count, default=2000,
                     help="log lines per container to include (default: 2000)")
-    bd.set_defaults(func=lambda a: cmd_bundle(Config.load(), a))
+    bd.set_defaults(func=lambda a: cmd_bundle(Config.load(a.project), a))
 
     return p
 
@@ -1201,6 +1623,11 @@ def main(argv=None) -> None:
         die(f"S3/MinIO error: {e}")
     except subprocess.CalledProcessError as e:
         die(f"command failed ({e.returncode}): {' '.join(e.cmd)}")
+    except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+        die(f"could not reach the environment ({getattr(e, 'reason', e)}). Check it "
+            f"with `status`, and bring it back with `start` if it is stopped.")
+    except OSError as e:
+        die(f"{e.strerror or e}: {e.filename or ''}. The tool needs to write to {HERE}.")
 
 
 if __name__ == "__main__":

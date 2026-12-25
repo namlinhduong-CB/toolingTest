@@ -17,6 +17,7 @@ Docker and is not meant to be exposed to a network.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -41,7 +42,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 # CLI subcommands that ea_repro understands. When the UI shells out, it calls
 # this same entrypoint again with one of these as the first argument (see main()).
-CLI_COMMANDS = {"up", "down", "status", "query", "load", "info", "logs", "bundle"}
+CLI_COMMANDS = {"up", "down", "start", "status", "query", "load", "info", "logs", "bundle"}
 
 
 def cli_base_cmd() -> list[str]:
@@ -63,6 +64,7 @@ class Job:
     def __init__(self) -> None:
         # RLock, because _run appends the final line whilst already holding the lock.
         self.lock = threading.RLock()
+        self.id = 0  # goes up with each job, so the page knows the log is a new one
         self.name: str | None = None
         self.argv: list[str] = []
         self.lines: list[str] = []
@@ -75,6 +77,7 @@ class Job:
         with self.lock:
             if self.running:
                 return False, f"'{self.name}' is still running."
+            self.id += 1
             self.name = name
             self.argv = argv
             self.lines = []
@@ -94,6 +97,7 @@ class Job:
         try:
             proc = subprocess.Popen(
                 cmd, cwd=str(HERE),
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1,
                 env={**os.environ, "PYTHONUNBUFFERED": "1"},
@@ -110,11 +114,12 @@ class Job:
         with self.lock:
             self.returncode = rc
             self.running = False
-            self._append(f"— finished (exit {rc}) —")
+            self._append(f"- finished (exit {rc}) -")
 
     def snapshot(self, since: int) -> dict:
         with self.lock:
             return {
+                "id": self.id,
                 "name": self.name,
                 "running": self.running,
                 "returncode": self.returncode,
@@ -193,6 +198,7 @@ def run_sync(argv: list[str], timeout: float = 620.0) -> dict:
         r = subprocess.run(
             [*cli_base_cmd(), *argv], cwd=str(HERE),
             capture_output=True, text=True, timeout=timeout,
+            stdin=subprocess.DEVNULL,
         )
         out = ANSI_RE.sub("", (r.stdout or "") + (r.stderr or ""))
         return {"ok": r.returncode == 0, "returncode": r.returncode, "output": out}
@@ -224,9 +230,25 @@ def read_state() -> dict | None:
     if not STATE_FILE.exists():
         return None
     try:
-        return json.loads(STATE_FILE.read_text())
+        state = json.loads(STATE_FILE.read_text())
     except Exception:  # noqa: BLE001
         return None
+    return state if isinstance(state, dict) and state.get("project") else None
+
+
+def env_running(state: dict | None) -> bool:
+    """True if any container of the current project is running."""
+    if not state:
+        return False
+    try:
+        r = subprocess.run(
+            ["docker", "ps", "-q", "--filter",
+             f"label=com.docker.compose.project={state['project']}"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return bool(r.stdout.strip())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -254,22 +276,43 @@ class Handler(BaseHTTPRequestHandler):
         if not length:
             return {}
         try:
-            return json.loads(self.rfile.read(length).decode() or "{}")
+            body = json.loads(self.rfile.read(length).decode() or "{}")
         except Exception:  # noqa: BLE001
             return {}
+        return body if isinstance(body, dict) else {}
+
+    def _is_local_page(self) -> bool:
+        """Refuse requests that some other website makes through the browser.
+
+        Without this, any page the engineer has open could post to this port and
+        tear the environment down.
+        """
+        allowed = {"localhost", "127.0.0.1", "[::1]", self.server.server_address[0]}
+        port = self.server.server_address[1]
+        hosts = {f"{h}:{port}" for h in allowed}
+        origin = self.headers.get("Origin")
+        if self.headers.get("Host") in hosts and \
+                (origin is None or origin in {f"http://{h}" for h in hosts}):
+            return True
+        self._json({"ok": False, "error": "only this tool's own page can do that"}, 403)
+        return False
 
     # -- routing -----------------------------------------------------------
     def do_GET(self) -> None:
+        if not self._is_local_page():
+            return
         if self.path == "/" or self.path.startswith("/index"):
             self._send(200, PAGE.encode(), "text/html; charset=utf-8")
         elif self.path == "/api/log" or self.path.startswith("/api/log?"):
             since = 0
             if "?" in self.path:
                 q = dict(kv.split("=", 1) for kv in self.path.split("?", 1)[1].split("&") if "=" in kv)
-                since = int(q.get("since", "0") or 0)
+                since = int(q["since"]) if q.get("since", "").isdigit() else 0
             self._json(JOB.snapshot(since))
         elif self.path == "/api/state":
-            self._json({"state": read_state(), "running": JOB.running,
+            state = read_state()
+            self._json({"state": state, "env_running": env_running(state),
+                        "running": JOB.running,
                         "job": JOB.name})
         elif self.path == "/api/images":
             self._json({"images": list_ea_images()})
@@ -304,12 +347,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self) -> None:
+        if not self._is_local_page():
+            return
         body = self._read_body()
         if self.path == "/api/run":
             command = body.get("command")
-            params = body.get("params", {})
+            params = body.get("params") or {}
             builders = {"up": build_up_argv, "load": build_load_argv,
-                        "down": build_down_argv}
+                        "down": build_down_argv, "start": lambda _p: ["start"]}
             if command not in builders:
                 return self._json({"ok": False, "error": "unknown command"}, 400)
             argv = builders[command](params)
@@ -501,8 +546,10 @@ PAGE = r"""<!DOCTYPE html>
       <h2>Lifecycle</h2>
       <div class="btnrow">
         <button class="btn-2" id="btn-status" onclick="runStatus()">Status</button>
+        <button class="btn-2" id="btn-start" onclick="runCmd('start',{})">Start</button>
         <button class="btn-danger" id="btn-down" onclick="runDown()">Tear down</button>
       </div>
+      <div class="hint">Start brings the environment back after a tear down without purge, or a reboot.</div>
       <label class="chk"><input type="checkbox" id="purge"> Purge volumes &amp; state on tear down</label>
     </div>
 
@@ -551,7 +598,7 @@ PAGE = r"""<!DOCTYPE html>
 </main>
 
 <script>
-let logSince = 0, polling = false, pollTimer = null;
+let logSince = 0, logJob = 0, polling = false, pollTimer = null, envState = null;
 
 function el(id){return document.getElementById(id)}
 function setTab(t){
@@ -560,7 +607,8 @@ function setTab(t){
   el('tab-dataset').style.display = t==='dataset'?'block':'none';
 }
 function setStmt(s){el('stmt').value=s}
-function clearLog(){el('log').innerHTML=''; logSince=0;}
+function clearLog(){el('log').innerHTML='';}  // keep logSince, or the next poll brings it all back
+function esc(v){const d=document.createElement('span'); d.textContent=v; return d.innerHTML.replace(/"/g,'&quot;');}
 
 function lineClass(t){
   if(t.startsWith('✓')) return 'l-ok';
@@ -581,9 +629,19 @@ function appendLines(lines){
 }
 
 async function poll(){
-  const r = await fetch('/api/log?since='+logSince);
-  const s = await r.json();
-  if(s.lines && s.lines.length){ appendLines(s.lines); logSince = s.total; }
+  let s;
+  try{
+    s = await (await fetch('/api/log?since='+logSince)).json();
+    // A new job starts its log again from line 0, so fetch it from the top.
+    if(s.id !== logJob){
+      logJob = s.id; logSince = 0;
+      s = await (await fetch('/api/log?since=0')).json();
+    }
+  }catch(e){
+    el('job-badge').textContent='UI server not reachable'; el('job-badge').className='badge err';
+    return;
+  }
+  if(s.lines && s.total > logSince){ appendLines(s.lines); logSince = s.total; }
   el('job-name').textContent = s.name ? ('command: '+s.name) : 'idle';
   const badge = el('job-badge');
   if(s.running){
@@ -593,11 +651,12 @@ async function poll(){
     badge.textContent='done'; badge.className='badge ok';
   }else if(s.returncode!=null){
     badge.textContent='failed ('+s.returncode+')'; badge.className='badge err';
-  }else{ badge.textContent='—'; badge.className='badge'; }
+  }else{ badge.textContent='-'; badge.className='badge'; }
 
-  if(!s.running){
-    setBusy(false);
-    if(polling){ polling=false; refreshState(); }
+  if(s.running && !polling){ startPolling(); }  // e.g. the page was reloaded mid-job
+  if(!s.running && polling){
+    polling=false; clearInterval(pollTimer); pollTimer=null;
+    setBusy(false); refreshState();
   }
 }
 function startPolling(){
@@ -606,23 +665,25 @@ function startPolling(){
   pollTimer=setInterval(poll, 1000); poll();
 }
 function setBusy(b){
-  ['btn-up','btn-load','btn-down','btn-status'].forEach(id=>el(id).disabled=b);
+  ['btn-up','btn-load','btn-down','btn-status','btn-start'].forEach(id=>el(id).disabled=b);
 }
 
 function num(id){const v=el(id).value; return v===''?null:Number(v)}
 function txt(id){const v=el(id).value.trim(); return v===''?null:v}
 
 async function runCmd(command, params){
-  clearLogIfDone();
   const r = await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({command,params})});
   const j = await r.json();
   if(!j.ok){ appendLines(['! '+(j.message||j.error||'could not start')]); return; }
   startPolling();
 }
-function clearLogIfDone(){ /* keep history; no-op */ }
 
 function runUp(){
+  const name=txt('project')||'ea-repro';
+  if(envState && envState.project===name &&
+     !confirm("'"+name+"' already exists. Creating it again deletes it and all of its data. "+
+              "Use Start to bring it back instead, or change the project name under Advanced to keep both. Continue?")) return;
   runCmd('up',{
     nodes:num('nodes'), partitions:num('partitions'),
     analytics_ramsize:num('analytics_ramsize'), ea_memory:txt('ea_memory'),
@@ -645,8 +706,11 @@ function runDown(){
 }
 async function runStatus(){
   setBusy(true);
-  const r=await fetch('/api/status',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
-  const j=await r.json(); appendLines((j.output||'').split('\n')); setBusy(false);
+  try{
+    const r=await fetch('/api/status',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    const j=await r.json(); appendLines((j.output||'').split('\n'));
+  }catch(e){ appendLines(['! status failed: '+e]); }
+  setBusy(polling);
   refreshState();
 }
 async function runQuery(){
@@ -665,12 +729,13 @@ async function runQuery(){
 
 async function refreshState(){
   const r=await fetch('/api/state'); const j=await r.json();
+  envState=j.state;
   const st=j.state, ep=el('endpoints'), body=el('ep-body');
   const badge=el('envbadge'), dot=el('hdot');
   syncLogServices(st);
   if(st){
-    badge.textContent = 'project: '+st.project+' · '+st.nodes+' node(s)';
-    badge.className='badge ok'; dot.classList.add('on');
+    badge.textContent = 'project: '+st.project+' · '+st.nodes+' node(s)'+(j.env_running?'':' · stopped');
+    badge.className = j.env_running?'badge ok':'badge'; dot.classList.toggle('on', j.env_running);
     const ui=st.ea_ui_host_base, q=st.ea_query_host_base,
           mc=st.minio_console_host, ma=st.minio_api_host;
     body.innerHTML =
@@ -732,7 +797,7 @@ async function makeBundle(){
 function row(k,url,cred){
   return '<div><span class="k">'+k+'</span>'+
     '<a href="'+url+'" target="_blank">'+url+'</a>'+
-    (cred?' <span style="color:var(--muted)">('+cred+')</span>':'')+'</div>';
+    (cred?' <span style="color:var(--muted)">('+esc(cred)+')</span>':'')+'</div>';
 }
 
 loadImages();
@@ -763,8 +828,18 @@ def main() -> None:
     ap.add_argument("--no-open", action="store_true", help="do not open a browser automatically")
     args = ap.parse_args()
 
-    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
-    url = f"http://{args.host}:{args.port}"
+    # Move on to the next port if this one is taken, e.g. by another copy of the UI.
+    for port in range(args.port, args.port + 20):
+        try:
+            httpd = ThreadingHTTPServer((args.host, port), Handler)
+            break
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE:
+                sys.exit(f"cannot serve on {args.host}:{port}: {e.strerror}")
+            print(f"port {port} is in use, trying the next one")
+    else:
+        sys.exit("no free port found, pass a different --port")
+    url = f"http://{args.host}:{port}"
     print(f"EA Repro Control  →  {url}")
     print("Press Ctrl+C to stop.")
     if not args.no_open:
