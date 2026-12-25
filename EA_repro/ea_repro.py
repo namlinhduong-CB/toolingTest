@@ -728,14 +728,40 @@ def verify_count(cfg: Config) -> int:
 # Commands
 # --------------------------------------------------------------------------- #
 
+def reset_project(cfg: Config) -> bool:
+    """Remove any prior containers, volumes and network for this project.
+
+    `up` always provisions a fresh cluster, so a reused MinIO volume must not be
+    allowed to carry a stale topology (which makes joining nodes fail with
+    "storage location already contains a topology"). Returns True if it removed
+    anything.
+    """
+    ps = run(["docker", "ps", "-aq", "--filter", f"name={cfg.project}-"],
+             check=False, capture=True, quiet=True)
+    ids = [x for x in (ps.stdout or "").split() if x]
+    vl = run(["docker", "volume", "ls", "--format", "{{.Name}}"],
+             check=False, capture=True, quiet=True)
+    vols = [v for v in (vl.stdout or "").split() if v.startswith(cfg.project + "_")]
+    if not ids and not vols:
+        return False
+    if ids:
+        run(["docker", "rm", "-f", *ids], check=False, capture=True, quiet=True)
+    if vols:
+        run(["docker", "volume", "rm", *vols], check=False, capture=True, quiet=True)
+    run(["docker", "network", "rm", f"{cfg.project}_default"],
+        check=False, capture=True, quiet=True)
+    return True
+
+
 def cmd_up(cfg: Config, args) -> None:
     require_docker()
-
-    if STATE_FILE.exists() and not args.force:
-        warn("An environment state already exists. Existing containers will be "
-             "reused/updated. Use `down` first for a clean slate, or `--force`.")
-
     _validate_sizing(cfg)
+
+    # Always start fresh so a reused volume cannot carry a stale topology.
+    if reset_project(cfg):
+        warn(f"reset the existing '{cfg.project}' environment for a clean "
+             f"provision (use --project to run several side by side)")
+
     preflight_ports(cfg, strict=getattr(args, "strict_ports", False))
 
     step("1/8  Rendering docker-compose")
@@ -755,9 +781,11 @@ def cmd_up(cfg: Config, args) -> None:
         wait_ea_ui(cfg, i)
 
     step("5/8  Configuring blob storage & initializing cluster")
-    # Blob storage has to be set on every node before that node is initialised.
-    for name in cfg.node_names():
-        configure_blob_storage(cfg, name)
+    # Blob storage is a cluster-wide setting that owns one topology in the shared
+    # prefix, so only the seed node configures it. Joining nodes inherit it when
+    # they join, and pointing them at the same prefix would collide with the
+    # seed's topology ("storage location already contains a topology").
+    configure_blob_storage(cfg, "ea-node1")
     # Multi-node clusters need FQDN hostnames on all nodes before they join.
     if cfg.nodes > 1:
         for name in cfg.node_names():

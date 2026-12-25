@@ -287,3 +287,10 @@ at query time and `load` changes show up straight away.
   different `--project`.
 - The count does not match what you asked for after `load`: S3 listing can lag
   behind, so run `status` again.
+- `Selected storage location already contains a topology`: a joining node found
+  an existing cluster topology in the shared EA storage prefix, which happens
+  when `up` runs against a MinIO volume left over from an earlier cluster. `up`
+  now resets the project's containers and volumes before provisioning, so a
+  fresh `up` clears this on its own. Blob storage is configured only on the seed
+  node, because the setting is cluster wide and the other nodes inherit it when
+  they join, so they must not point at the same prefix themselves.
